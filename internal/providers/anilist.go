@@ -77,7 +77,12 @@ type CachedAniListInfo struct {
 	IsSpecial   bool   `json:"is_special"`
 }
 
+// aniListCacheVersion нужно увеличивать при изменении логики сопоставления тайтлов:
+// кэш старой версии сбрасывается, чтобы исправления поиска применились сразу после обновления.
+const aniListCacheVersion = 2
+
 type AniListCache struct {
+	Version int                          `json:"version,omitempty"`
 	Entries map[string]CachedAniListInfo `json:"entries"`
 }
 
@@ -89,10 +94,17 @@ func loadAniListCache() *AniListCache {
 		return aniListCacheInst
 	}
 
-	c := &AniListCache{Entries: make(map[string]CachedAniListInfo)}
+	c := &AniListCache{Version: aniListCacheVersion, Entries: make(map[string]CachedAniListInfo)}
 	data, err := os.ReadFile(aniListCacheFile)
 	if err == nil {
-		_ = json.Unmarshal(data, c)
+		var loaded AniListCache
+		if json.Unmarshal(data, &loaded) == nil && loaded.Version == aniListCacheVersion {
+			if loaded.Entries == nil {
+				loaded.Entries = make(map[string]CachedAniListInfo)
+			}
+			loaded.Version = aniListCacheVersion
+			c = &loaded
+		}
 	}
 	aniListCacheInst = c
 	return c
@@ -107,7 +119,7 @@ func SetAniListCacheDir(dir string) {
 
 func ClearAniListCache() {
 	aniListCacheLock.Lock()
-	aniListCacheInst = &AniListCache{Entries: make(map[string]CachedAniListInfo)}
+	aniListCacheInst = &AniListCache{Version: aniListCacheVersion, Entries: make(map[string]CachedAniListInfo)}
 	fileToRemove := aniListCacheFile
 	aniListCacheLock.Unlock()
 
@@ -126,6 +138,7 @@ func saveAniListCache(c *AniListCache) error {
 	aniListCacheLock.Lock()
 	defer aniListCacheLock.Unlock()
 
+	c.Version = aniListCacheVersion
 	_ = os.MkdirAll(filepath.Dir(aniListCacheFile), 0755)
 	data, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
@@ -376,23 +389,22 @@ query ($search: String) {
 		// 2. Проверка значимых слов
 		matchedWordCount := 0
 		firstWordMatched := false
+		for idx, w := range significantQueryWords {
+			if isExactBaseMatch || containsMatchWord(romaji, w) || containsMatchWord(english, w) {
+				matchedWordCount++
+				score += 6
+				if idx == 0 {
+					firstWordMatched = true
+					score += 8 // Первое слово названия — самое важное
+				} else if idx == 1 {
+					score += 4
+				}
+			}
+		}
 		if isExactBaseMatch {
 			matchedWordCount = len(significantQueryWords)
 			firstWordMatched = true
 			score += 15
-		} else {
-			for idx, w := range significantQueryWords {
-				if containsMatchWord(romaji, w) || containsMatchWord(english, w) {
-					matchedWordCount++
-					score += 6
-					if idx == 0 {
-						firstWordMatched = true
-						score += 8 // Первое слово названия — самое важное
-					} else if idx == 1 {
-						score += 4
-					}
-				}
-			}
 		}
 
 		// Кандидат обязан иметь прямое отношение к названию тайтла
@@ -413,16 +425,16 @@ query ($search: String) {
 		}
 
 		// 3. Сезоны
-		if hasQuerySeason && querySeason > 1 {
-			if hasCandSeason && candSeason == querySeason {
-				score += 20
-			} else if hasCandSeason && candSeason != querySeason {
+		// Если сезон в запросе не указан явно, считается, что нужен первый сезон.
+		if querySeason > 1 {
+			if candSeason == querySeason {
+				score += 30
+			} else {
+				// Кандидат без явного указания сезона относится к первому сезону.
 				score -= 15
 			}
-		} else if hasQuerySeason && querySeason == 1 {
-			if hasCandSeason && candSeason > 1 {
-				score -= 10
-			}
+		} else if hasCandSeason && candSeason > 1 {
+			score -= 10
 		}
 
 		// 4. Формат

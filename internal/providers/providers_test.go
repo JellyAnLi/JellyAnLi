@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -361,6 +363,224 @@ func TestAniListRejectsHaoLieForMashle(t *testing.T) {
 	}
 }
 
+// Кандидаты Shikimori для запроса "Ore dake Level Up na Ken" (реальная выдача API).
+// Второй сезон намеренно идёт первым: выбор не должен зависеть от порядка результатов.
+const shikimoriSoloLevelingResults = `[
+	{"id":58567,"name":"Ore dake Level Up na Ken Season 2: Arise from the Shadow","russian":"Поднятие уровня в одиночку 2: Восстаньте из тени","kind":"tv"},
+	{"id":64546,"name":"Ore dake Level Up na Ken: Beyond the System","russian":"Поднятие уровня в одиночку: За гранью системы","kind":"movie"},
+	{"id":58224,"name":"Ore dake Level Up na Ken: How to Get Stronger","russian":"Поднятие уровня в одиночку: Как стать сильнее","kind":"tv_special"},
+	{"id":52299,"name":"Ore dake Level Up na Ken","russian":"Поднятие уровня в одиночку","kind":"tv"}
+]`
 
+func withTempShikimoriCache(t *testing.T) {
+	t.Helper()
+	oldFile := shikimoriCacheFile
+	SetShikimoriCacheDir(t.TempDir())
+	t.Cleanup(func() {
+		shikimoriCacheLock.Lock()
+		shikimoriCacheFile = oldFile
+		shikimoriCacheInst = nil
+		shikimoriCacheLock.Unlock()
+	})
+}
 
+func withTempAniListCache(t *testing.T) {
+	t.Helper()
+	oldFile := aniListCacheFile
+	SetAniListCacheDir(t.TempDir())
+	t.Cleanup(func() {
+		aniListCacheLock.Lock()
+		aniListCacheFile = oldFile
+		aniListCacheInst = nil
+		aniListCacheLock.Unlock()
+	})
+}
 
+func newSoloLevelingShikimoriServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/animes":
+			w.Write([]byte(shikimoriSoloLevelingResults))
+		case "/api/animes/52299/franchise":
+			w.Write([]byte(`{"links":[],"nodes":[{"id":52299,"name":"Ore dake Level Up na Ken","russian":"Поднятие уровня в одиночку","kind":"tv"}]}`))
+		case "/api/animes/58567/franchise":
+			w.Write([]byte(`{"links":[{"id":1,"source_id":58567,"target_id":52299,"relation":"prequel"}],"nodes":[{"id":52299,"name":"Ore dake Level Up na Ken","russian":"Поднятие уровня в одиночку","kind":"tv"},{"id":58567,"name":"Ore dake Level Up na Ken Season 2: Arise from the Shadow","russian":"Поднятие уровня в одиночку 2: Восстаньте из тени","kind":"tv"}]}`))
+		default:
+			w.Write([]byte(`[]`))
+		}
+	}))
+	t.Cleanup(ts.Close)
+
+	oldHost := shikimoriHost
+	shikimoriHost = ts.URL
+	t.Cleanup(func() { shikimoriHost = oldHost })
+	return ts
+}
+
+func TestShikimoriPrefersSeasonOneOverSequelForBaseQuery(t *testing.T) {
+	newSoloLevelingShikimoriServer(t)
+	withTempShikimoriCache(t)
+
+	prov := Get("shikimori")
+	meta, err := prov.Search("Ore dake Level Up na Ken", "")
+	if err != nil {
+		t.Fatalf("Search failed: %v", err)
+	}
+	if meta == nil {
+		t.Fatalf("expected metadata result")
+	}
+	if meta.Season != 1 || meta.ID != 52299 {
+		t.Fatalf("expected season 1 (id 52299), got season %d (id %d)", meta.Season, meta.ID)
+	}
+	if meta.TitleRomaji != "Ore dake Level Up na Ken" {
+		t.Errorf("expected TitleRomaji 'Ore dake Level Up na Ken', got '%s'", meta.TitleRomaji)
+	}
+	if meta.ShowTitleRu != "Поднятие уровня в одиночку" {
+		t.Errorf("expected ShowTitleRu 'Поднятие уровня в одиночку', got '%s'", meta.ShowTitleRu)
+	}
+}
+
+func TestShikimoriStillPrefersExplicitSequelQuery(t *testing.T) {
+	newSoloLevelingShikimoriServer(t)
+
+	cases := []string{
+		"Ore dake Level Up na Ken 2",
+		"Ore dake Level Up na Ken BDRemux 2",
+	}
+	for _, query := range cases {
+		withTempShikimoriCache(t)
+		t.Run(query, func(t *testing.T) {
+			prov := Get("shikimori")
+			meta, err := prov.Search(query, "")
+			if err != nil {
+				t.Fatalf("Search failed: %v", err)
+			}
+			if meta == nil {
+				t.Fatalf("expected metadata result")
+			}
+			if meta.Season != 2 || meta.ID != 58567 {
+				t.Fatalf("expected season 2 (id 58567), got season %d (id %d)", meta.Season, meta.ID)
+			}
+		})
+	}
+}
+
+const aniListSoloLevelingResponse = `{
+	"data": {"Page": {"media": [
+		{
+			"id": 176496,
+			"title": {"romaji": "Ore dake Level Up na Ken: Season 2 - Arise from the Shadow", "english": "Solo Leveling Season 2 -Arise from the Shadow-"},
+			"format": "TV",
+			"episodes": 13,
+			"relations": {"edges": [{"relationType": "PREQUEL", "node": {"id": 151807, "format": "TV", "title": {"romaji": "Ore dake Level Up na Ken"}}}]}
+		},
+		{
+			"id": 151807,
+			"title": {"romaji": "Ore dake Level Up na Ken", "english": "Solo Leveling"},
+			"format": "TV",
+			"episodes": 12,
+			"relations": {"edges": []}
+		}
+	]}}
+}`
+
+func newSoloLevelingAniListServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(aniListSoloLevelingResponse))
+	}))
+	t.Cleanup(ts.Close)
+
+	oldEndpoint := aniListEndpoint
+	aniListEndpoint = ts.URL
+	t.Cleanup(func() { aniListEndpoint = oldEndpoint })
+	return ts
+}
+
+func TestAniListPrefersSeasonOneOverSequelForBaseQuery(t *testing.T) {
+	newSoloLevelingAniListServer(t)
+	withTempAniListCache(t)
+
+	prov := Get("anilist")
+	meta, err := prov.Search("Ore dake Level Up na Ken", "")
+	if err != nil {
+		t.Fatalf("Search failed: %v", err)
+	}
+	if meta == nil {
+		t.Fatalf("expected metadata result")
+	}
+	if meta.Season != 1 {
+		t.Fatalf("expected season 1, got season %d", meta.Season)
+	}
+	if meta.TitleRomaji != "Ore dake Level Up na Ken" {
+		t.Errorf("expected TitleRomaji 'Ore dake Level Up na Ken', got '%s'", meta.TitleRomaji)
+	}
+}
+
+func TestAniListStillPrefersExplicitSequelQuery(t *testing.T) {
+	newSoloLevelingAniListServer(t)
+	withTempAniListCache(t)
+
+	prov := Get("anilist")
+	meta, err := prov.Search("Ore dake Level Up na Ken 2", "")
+	if err != nil {
+		t.Fatalf("Search failed: %v", err)
+	}
+	if meta == nil {
+		t.Fatalf("expected metadata result")
+	}
+	if meta.Season != 2 {
+		t.Fatalf("expected season 2, got season %d", meta.Season)
+	}
+}
+
+func TestLegacyShikimoriCacheIsResetAfterUpgrade(t *testing.T) {
+	withTempShikimoriCache(t)
+	dir := filepath.Dir(shikimoriCacheFile)
+
+	legacy := `{"translations":{"Ore dake Level Up na Ken":{"id":58567,"russian":"Поднятие уровня в одиночку","romaji":"Ore dake Level Up na Ken Season 2: Arise from the Shadow","season":2,"is_movie":false,"is_special":false}}}`
+	if err := os.WriteFile(shikimoriCacheFile, []byte(legacy), 0644); err != nil {
+		t.Fatalf("write legacy cache: %v", err)
+	}
+	if got := GetShikimoriCacheCount(); got != 0 {
+		t.Fatalf("expected legacy shikimori cache to be reset, got %d entries", got)
+	}
+
+	versioned := `{"version":2,"translations":{"X":{"russian":"Икс","season":1}}}`
+	if err := os.WriteFile(filepath.Join(dir, "shikimori_cache.json"), []byte(versioned), 0644); err != nil {
+		t.Fatalf("write versioned cache: %v", err)
+	}
+	shikimoriCacheLock.Lock()
+	shikimoriCacheInst = nil
+	shikimoriCacheLock.Unlock()
+	if got := GetShikimoriCacheCount(); got != 1 {
+		t.Fatalf("expected versioned shikimori cache to be loaded, got %d entries", got)
+	}
+}
+
+func TestLegacyAniListCacheIsResetAfterUpgrade(t *testing.T) {
+	withTempAniListCache(t)
+	dir := filepath.Dir(aniListCacheFile)
+
+	legacy := `{"entries":{"Ore dake Level Up na Ken":{"title_romaji":"Ore dake Level Up na Ken: Season 2 - Arise from the Shadow","season":2}}}`
+	if err := os.WriteFile(aniListCacheFile, []byte(legacy), 0644); err != nil {
+		t.Fatalf("write legacy cache: %v", err)
+	}
+	if got := GetAniListCacheCount(); got != 0 {
+		t.Fatalf("expected legacy anilist cache to be reset, got %d entries", got)
+	}
+
+	versioned := `{"version":2,"entries":{"X":{"title_romaji":"X","season":1}}}`
+	if err := os.WriteFile(filepath.Join(dir, "anilist_cache.json"), []byte(versioned), 0644); err != nil {
+		t.Fatalf("write versioned cache: %v", err)
+	}
+	aniListCacheLock.Lock()
+	aniListCacheInst = nil
+	aniListCacheLock.Unlock()
+	if got := GetAniListCacheCount(); got != 1 {
+		t.Fatalf("expected versioned anilist cache to be loaded, got %d entries", got)
+	}
+}

@@ -87,17 +87,24 @@ type CachedShikimoriInfo struct {
 	IsSpecial   bool   `json:"is_special"`
 }
 
+// shikimoriCacheVersion нужно увеличивать при изменении логики сопоставления тайтлов:
+// кэш старой версии сбрасывается, чтобы исправления поиска применились сразу после обновления.
+const shikimoriCacheVersion = 2
+
 type ShikimoriCache struct {
+	Version      int                            `json:"version,omitempty"`
 	Translations map[string]CachedShikimoriInfo `json:"translations"`
 }
 
 func (c *ShikimoriCache) UnmarshalJSON(data []byte) error {
 	var raw struct {
+		Version      int                        `json:"version"`
 		Translations map[string]json.RawMessage `json:"translations"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
+	c.Version = raw.Version
 	c.Translations = make(map[string]CachedShikimoriInfo)
 	for k, v := range raw.Translations {
 		var info CachedShikimoriInfo
@@ -116,7 +123,7 @@ func (c *ShikimoriCache) UnmarshalJSON(data []byte) error {
 func SetShikimoriCacheForTest(translations map[string]CachedShikimoriInfo) func() {
 	shikimoriCacheLock.Lock()
 	old := shikimoriCacheInst
-	shikimoriCacheInst = &ShikimoriCache{Translations: translations}
+	shikimoriCacheInst = &ShikimoriCache{Version: shikimoriCacheVersion, Translations: translations}
 	shikimoriCacheLock.Unlock()
 
 	return func() {
@@ -134,10 +141,13 @@ func loadShikimoriCache() *ShikimoriCache {
 		return shikimoriCacheInst
 	}
 
-	c := &ShikimoriCache{Translations: make(map[string]CachedShikimoriInfo)}
+	c := &ShikimoriCache{Version: shikimoriCacheVersion, Translations: make(map[string]CachedShikimoriInfo)}
 	data, err := os.ReadFile(shikimoriCacheFile)
 	if err == nil {
 		_ = json.Unmarshal(data, c)
+		if c.Version != shikimoriCacheVersion {
+			c = &ShikimoriCache{Version: shikimoriCacheVersion, Translations: make(map[string]CachedShikimoriInfo)}
+		}
 	}
 	shikimoriCacheInst = c
 	return c
@@ -152,7 +162,7 @@ func SetShikimoriCacheDir(dir string) {
 
 func ClearShikimoriCache() {
 	shikimoriCacheLock.Lock()
-	shikimoriCacheInst = &ShikimoriCache{Translations: make(map[string]CachedShikimoriInfo)}
+	shikimoriCacheInst = &ShikimoriCache{Version: shikimoriCacheVersion, Translations: make(map[string]CachedShikimoriInfo)}
 	fileToRemove := shikimoriCacheFile
 	shikimoriCacheLock.Unlock()
 
@@ -171,6 +181,7 @@ func saveShikimoriCache(c *ShikimoriCache) error {
 	shikimoriCacheLock.Lock()
 	defer shikimoriCacheLock.Unlock()
 
+	c.Version = shikimoriCacheVersion
 	_ = os.MkdirAll(filepath.Dir(shikimoriCacheFile), 0755)
 	data, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
@@ -368,23 +379,22 @@ func (p *ShikimoriProvider) Search(query string, proxyURL string) (*AnimeMetadat
 		// 2. Проверка значимых слов
 		matchedWordCount := 0
 		firstWordMatched := false
+		for idx, w := range significantQueryWords {
+			if isExactBaseMatch || containsMatchWord(resName, w) || containsMatchWord(resRus, w) {
+				matchedWordCount++
+				score += 6
+				if idx == 0 {
+					firstWordMatched = true
+					score += 8 // Первое слово названия — самое важное
+				} else if idx == 1 {
+					score += 4
+				}
+			}
+		}
 		if isExactBaseMatch {
 			matchedWordCount = len(significantQueryWords)
 			firstWordMatched = true
 			score += 15
-		} else {
-			for idx, w := range significantQueryWords {
-				if containsMatchWord(resName, w) || containsMatchWord(resRus, w) {
-					matchedWordCount++
-					score += 6
-					if idx == 0 {
-						firstWordMatched = true
-						score += 8 // Первое слово названия — самое важное
-					} else if idx == 1 {
-						score += 4
-					}
-				}
-			}
 		}
 
 		// Кандидат обязан иметь прямое отношение к названию тайтла
@@ -405,16 +415,16 @@ func (p *ShikimoriProvider) Search(query string, proxyURL string) (*AnimeMetadat
 		}
 
 		// 3. Сезоны
-		if hasQuerySeason && querySeason > 1 {
-			if hasCandSeason && candSeason == querySeason {
-				score += 20
-			} else if hasCandSeason && candSeason != querySeason {
+		// Если сезон в запросе не указан явно, считается, что нужен первый сезон.
+		if querySeason > 1 {
+			if candSeason == querySeason {
+				score += 30
+			} else {
+				// Кандидат без явного указания сезона относится к первому сезону.
 				score -= 15
 			}
-		} else if hasQuerySeason && querySeason == 1 {
-			if hasCandSeason && candSeason > 1 {
-				score -= 10
-			}
+		} else if hasCandSeason && candSeason > 1 {
+			score -= 10
 		}
 
 		// 4. Формат
